@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     pin::Pin,
     sync::{
@@ -48,12 +49,16 @@ struct Cli {
 
     #[arg(long, default_value = "capped")]
     bandwidth_mode: BandwidthModeArg,
+
+    #[arg(long, value_parser = parse_target_mps)]
+    target_mps: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
 struct ServerConfig {
     rate_bps: u64,
     bandwidth_mode: BandwidthMode,
+    target_mps: Option<f64>,
     chunk_mode: ChunkMode,
     default_chunk_min: usize,
     default_chunk_max: usize,
@@ -65,6 +70,7 @@ struct ServerConfig {
 struct TrafficService {
     cfg: ServerConfig,
     metrics: Arc<ServerMetrics>,
+    per_connection: Arc<tokio::sync::Mutex<HashMap<SocketAddr, Arc<ConnectionState>>>>,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -139,6 +145,22 @@ impl Drop for StreamMetricsGuard {
     }
 }
 
+#[derive(Debug, Default)]
+struct ConnectionState {
+    active_subscriptions: AtomicUsize,
+}
+
+#[derive(Debug)]
+struct ConnectionGuard {
+    state: Arc<ConnectionState>,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.state.active_subscriptions.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[tonic::async_trait]
 impl TrafficGenerator for TrafficService {
     type StreamRandomStream = Pin<Box<dyn Stream<Item = Result<TrafficChunk, Status>> + Send + 'static>>;
@@ -147,6 +169,7 @@ impl TrafficGenerator for TrafficService {
         &self,
         request: Request<StreamRequest>,
     ) -> Result<Response<Self::StreamRandomStream>, Status> {
+        let remote_addr = request.remote_addr();
         let req = request.into_inner();
 
         let min_chunk_size = if req.min_chunk_size == 0 {
@@ -179,17 +202,37 @@ impl TrafficGenerator for TrafficService {
 
         let interval = Duration::from_millis(req.interval_ms as u64);
         let max_messages = req.max_messages;
-        let bytes_per_second = (self.cfg.rate_bps / 8).max(1) as u128;
+        let bytes_per_second = (self.cfg.rate_bps / 8).max(1) as f64;
         let bandwidth_mode = self.cfg.bandwidth_mode;
+        let target_mps = self.cfg.target_mps;
         let chunk_mode = self.cfg.chunk_mode;
         let fixed_chunk_size = self.cfg.fixed_chunk_size;
+        let pace_by_bps = matches!(bandwidth_mode, BandwidthMode::Capped) && target_mps.is_none();
         let metrics = Arc::clone(&self.metrics);
+
+        let connection_state = if let Some(addr) = remote_addr {
+            let mut map = self.per_connection.lock().await;
+            Some(
+                map.entry(addr)
+                    .or_insert_with(|| Arc::new(ConnectionState::default()))
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        let connection_guard = connection_state.as_ref().map(|state| {
+            state.active_subscriptions.fetch_add(1, Ordering::Relaxed);
+            ConnectionGuard {
+                state: Arc::clone(state),
+            }
+        });
 
         let stream = async_stream::try_stream! {
             let mut sent_count = 0u64;
             let mut sent_bytes = 0u128;
             let mut prng_state = seed();
             let mut metrics_guard = StreamMetricsGuard::new(metrics);
+            let _connection_guard = connection_guard;
             let start = Instant::now();
             let mut next_interval_tick = start;
 
@@ -198,11 +241,30 @@ impl TrafficGenerator for TrafficService {
                     break;
                 }
 
+                let active_on_connection = connection_state
+                    .as_ref()
+                    .map(|state| state.active_subscriptions.load(Ordering::Relaxed).max(1))
+                    .unwrap_or(1);
+
                 if matches!(bandwidth_mode, BandwidthMode::Capped) && !interval.is_zero() {
                     next_interval_tick += interval;
                     let now = Instant::now();
                     if next_interval_tick > now {
                         tokio::time::sleep(next_interval_tick - now).await;
+                    }
+                }
+
+                if matches!(bandwidth_mode, BandwidthMode::Capped) {
+                    if let Some(mps) = target_mps {
+                        let next_message_index = sent_count + 1;
+                        let per_stream_mps = mps / active_on_connection as f64;
+                        let ideal_elapsed = Duration::from_secs_f64(next_message_index as f64 / per_stream_mps);
+                        if let Some(target) = start.checked_add(ideal_elapsed) {
+                            let now = Instant::now();
+                            if target > now {
+                                tokio::time::sleep(target - now).await;
+                            }
+                        }
                     }
                 }
 
@@ -215,10 +277,11 @@ impl TrafficGenerator for TrafficService {
                 };
 
                 let next_total = sent_bytes + chunk_size as u128;
-                if matches!(bandwidth_mode, BandwidthMode::Capped) {
+                if pace_by_bps {
+                    let per_stream_bps = bytes_per_second / active_on_connection as f64;
                     let ideal_elapsed = Duration::from_nanos(
-                        ((next_total.saturating_mul(1_000_000_000)) / bytes_per_second)
-                            .min(u64::MAX as u128) as u64,
+                        ((next_total as f64 * 1_000_000_000_f64) / per_stream_bps)
+                            .min(u64::MAX as f64) as u64,
                     );
 
                     if let Some(target) = start.checked_add(ideal_elapsed) {
@@ -284,6 +347,19 @@ fn parse_bps(value: &str) -> Result<u64, String> {
     }
 
     Ok(bps)
+}
+
+fn parse_target_mps(value: &str) -> Result<f64, String> {
+    let parsed = value
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| "invalid target-mps value".to_string())?;
+
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return Err("target-mps must be a positive number".to_string());
+    }
+
+    Ok(parsed)
 }
 
 fn parse_chunk_size_arg(value: &str) -> Result<u32, String> {
@@ -452,10 +528,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let default_chunk_min = cli.chunk_min as usize;
     let default_chunk_max = cli.chunk_max as usize;
     let default_chunk_mean = cli.chunk_mean as usize;
-    let fixed_chunk_size = cli.fixed_chunk_size as usize;
+    let mut fixed_chunk_size = cli.fixed_chunk_size as usize;
+    let target_mps = cli.target_mps;
 
     validate_absolute_chunk_bounds(default_chunk_min, default_chunk_max)
         .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+
+    if matches!(bandwidth_mode, BandwidthMode::Saturate) && target_mps.is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--target-mps requires --bandwidth-mode capped",
+        )
+        .into());
+    }
+
+    if let Some(mps) = target_mps.filter(|_| matches!(chunk_mode, ChunkMode::Fixed)) {
+        let derived = (cli.rate_bps as f64 / (mps * 8.0)).round() as usize;
+        validate_absolute_chunk_bounds(derived, derived)
+            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+        fixed_chunk_size = derived;
+    }
 
     if matches!(chunk_mode, ChunkMode::Variable) {
         build_exponential_sampler(default_chunk_min, default_chunk_max, default_chunk_mean)
@@ -469,6 +561,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = ServerConfig {
         rate_bps: cli.rate_bps,
         bandwidth_mode,
+        target_mps,
         chunk_mode,
         default_chunk_min,
         default_chunk_max,
@@ -476,10 +569,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         fixed_chunk_size,
     };
     let metrics = Arc::new(ServerMetrics::default());
+    let per_connection = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
     let svc = TrafficGeneratorServer::new(TrafficService {
         cfg: cfg.clone(),
         metrics: Arc::clone(&metrics),
+        per_connection: Arc::clone(&per_connection),
     })
         .accept_compressed(CompressionEncoding::Zstd)
         .send_compressed(CompressionEncoding::Zstd);
@@ -491,17 +586,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         BandwidthMode::Capped => match cfg.chunk_mode {
             ChunkMode::Variable => println!(
-                "Traffic gRPC server listening on {addr} with bandwidth_mode=capped, rate={} ({}), mode=variable, chunk_min={} chunk_max={} chunk_mean={}",
+                "Traffic gRPC server listening on {addr} with bandwidth_mode=capped, rate={} ({}), target_mps={:?}, mode=variable, chunk_min={} chunk_max={} chunk_mean={} (with target_mps, pacing follows messages/sec; rate is informational)",
                 cfg.rate_bps,
                 format_bps_human(cfg.rate_bps as f64),
+                cfg.target_mps,
                 cfg.default_chunk_min,
                 cfg.default_chunk_max,
                 cfg.default_chunk_mean,
             ),
             ChunkMode::Fixed => println!(
-                "Traffic gRPC server listening on {addr} with bandwidth_mode=capped, rate={} ({}), mode=fixed, chunk_size={} bytes",
+                "Traffic gRPC server listening on {addr} with bandwidth_mode=capped, rate={} ({}), target_mps={:?}, mode=fixed, chunk_size={} bytes",
                 cfg.rate_bps,
                 format_bps_human(cfg.rate_bps as f64),
+                cfg.target_mps,
                 cfg.fixed_chunk_size,
             ),
         },
