@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+package traffic;
+
+service TrafficGenerator {
+  rpc StreamRandom (StreamRequest) returns (stream TrafficChunk);
+}
+
+message StreamRequest {
+  uint32 min_chunk_size = 1;
+  uint32 max_chunk_size = 2;
+  uint32 interval_ms = 3;
+  uint64 max_messages = 4;
+  uint32 target_mean_chunk_size = 5;
+}
+
+message TrafficChunk {
+  uint64 sequence = 1;
+  uint64 sent_unix_ms = 2;
+  bytes payload = 3;
+}

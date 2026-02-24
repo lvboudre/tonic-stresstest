@@ -1,0 +1,21 @@
+[package]
+name = "tonic-stresstest"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+http = "1.4.0"
+hyper = "1.8.1"
+tokio = { version = "1.49.0", features = ["full"] }
+tonic = { version = "0.14.5", features = ["tls-ring", "tls-native-roots", "gzip", "zstd"] }
+clap = { version = "4.5.53", features = ["derive"] }
+async-stream = "0.3.6"
+prost = "0.14.0"
+tonic-prost = "0.14.5"
+tokio-stream = "0.1.18"
+tower = "0.5.3"
+zstd = "0.13.3"
+indicatif = "0.17.11"
+
+[build-dependencies]
+tonic-prost-build = "0.14.5"
